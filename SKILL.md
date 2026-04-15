@@ -1,58 +1,66 @@
-# WeChat 文档去重 Skill
+---
+name: wechat-dedup
+description: "Scans WeChat folders for duplicate PDF and Word documents using two-phase content fingerprinting (file size grouping + MD5 hash), quarantines duplicates for safe user review before deletion. Use when the user wants to find and clean up duplicate files in WeChat folders, deduplicate PDF or Word documents from WeChat, or free up storage occupied by WeChat duplicate downloads."
+---
 
-> 基于 Piotr Kołaczkowski (fclones作者) 的去重算法思想设计
+# WeChat Document Deduplicator
 
-## 功能
+Scan WeChat file directories for duplicate documents (PDF, Word) using a two-phase content fingerprinting strategy inspired by [fclones](https://github.com/pkolaczk/fclones), then quarantine duplicates for safe user review.
 
-扫描微信文件夹中的重复文档（PDF、Word），通过**内容指纹**识别重复文件，将重复项移动到隔离文件夹等待用户确认删除。
+## Workflow
 
-## 触发词
+1. **Scan** — Recursively walk WeChat document folders for `.pdf`, `.doc`, `.docx` files
+2. **Fingerprint** — Group files by size first (fast O(n) pass), then compute MD5 hashes only for size-matched candidates (reduces disk I/O)
+3. **Group** — Cluster files with identical fingerprints into duplicate groups
+4. **Select keeper** — In each group, keep the file with the earliest creation time (`st_birthtime` on macOS)
+5. **Preview & confirm** — Present the duplicate groups to the user with file names, sizes, and creation dates. **Wait for explicit user confirmation before proceeding**
+6. **Quarantine** — Move confirmed duplicates to `~/微信重复文件_待删除/` (handles filename collisions with auto-incrementing suffixes)
+7. **Report** — Generate a markdown report at `~/微信重复文件_待删除/去重报告.md` showing groups, space saved, and original file paths for recovery
 
-- `微信去重`
-- `清理微信重复文件`
-- `wechat dedup`
-
-## 工作流程
-
-1. **扫描**：遍历微信文件夹，找出所有 PDF 和 Word 文档
-2. **指纹计算**：对每个文件计算内容指纹（文件大小 + MD5哈希）
-3. **分组**：将相同指纹的文件归为一组
-4. **保留策略**：每组保留**最早创建**的文件
-5. **隔离**：将重复文件移动到 `~/微信重复文件_待删除/` 文件夹
-6. **报告**：生成去重报告，显示节省的空间
-
-## 使用方法
-
-```
-/wechat-dedup
-```
-
-或直接说：`帮我清理微信的重复文件`
-
-## 配置
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| 扫描路径 | 微信文件夹 | 自动检测 |
-| 文件类型 | PDF, DOC, DOCX | 可扩展 |
-| 隔离文件夹 | ~/微信重复文件_待删除/ | 30天后用户自行删除 |
-| 保留策略 | 最早创建 | 按创建时间 |
-
-## 安全机制
-
-- **不直接删除**：只移动到隔离文件夹
-- **保留原始路径**：在报告中记录文件原始位置
-- **可恢复**：30天内可从隔离文件夹恢复
-
-## 技术实现
-
-使用 Python 脚本 `dedup.py` 执行核心逻辑：
-- `hashlib` 计算 MD5 指纹
-- `PyPDF2` 读取 PDF 内容（可选）
-- `python-docx` 读取 Word 内容（可选）
-
-## 执行脚本
+## Usage
 
 ```bash
-python3 ~/.claude/skills/wechat-dedup/dedup.py
+python3 dedup.py
 ```
+
+Default WeChat scan paths on macOS:
+- `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files`
+- `~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support`
+
+## Core Implementation
+
+<!-- file: dedup.py -->
+
+```python
+def find_duplicates(documents: list) -> dict:
+    """Two-phase duplicate detection (fclones strategy)."""
+    # Phase 1: Group by file size — O(n), no disk I/O
+    size_groups = defaultdict(list)
+    for doc in documents:
+        size_groups[doc.stat().st_size].append(doc)
+
+    # Phase 2: Hash only size-matched candidates
+    hash_groups = defaultdict(list)
+    for size, files in size_groups.items():
+        if len(files) < 2:
+            continue
+        for filepath in files:
+            file_hash = get_file_hash(filepath)
+            if file_hash:
+                hash_groups[file_hash].append(filepath)
+
+    return {h: files for h, files in hash_groups.items() if len(files) >= 2}
+```
+
+## Safety
+
+- **No direct deletion** — Files are moved to a quarantine folder, never deleted
+- **User confirmation required** — Duplicate list is shown and approval requested before any file moves
+- **Original paths preserved** — The generated report records every file's original location for easy recovery
+- **Collision-safe moves** — Filename conflicts in the quarantine folder are resolved with incrementing suffixes
+
+## Error Handling
+
+- Missing WeChat paths are silently skipped (the user may not have all paths configured)
+- Unreadable files (permission errors, locked files) are skipped without crashing
+- If the quarantine directory cannot be created, the script exits before moving any files
